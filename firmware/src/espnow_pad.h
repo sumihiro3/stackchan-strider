@@ -39,6 +39,9 @@ bool takeStick(int& x, int& y, bool& stop);
  */
 void takePresses(uint8_t& once, uint8_t& loop);
 
+/** 返事(PairAck)に載せて、コントローラーの画面に出す電池の残り [%]。不明なら -1(載せない)。 */
+void setBattery(int percent);
+
 /** 最後に値が届いた時刻 [ms](まだなら 0)。 */
 uint32_t lastStickMs();
 

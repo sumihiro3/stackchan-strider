@@ -18,6 +18,8 @@ constexpr uint8_t BUTTON_STOP = 0x01;  // スティックを押し込んでい�
 // 押している間の状態ではなく回数を送るので、パケットが落ちても押しを取りこぼさず、同じ値が何回届いても 1 回しか動かない
 constexpr uint8_t PRESS_ONCE_SHIFT = 1;  // くるっと 1 回転(bit 1-2)
 constexpr uint8_t PRESS_LOOP_SHIFT = 3;  // 回り続ける・止める(bit 3-4)
+// PairAck の y がこの値なら、x はスタックチャンの電池の残り [%](0〜100)。古いファームは y = 0 で送る
+constexpr int8_t ACK_HAS_BATTERY = 1;
 constexpr size_t PACKET_SIZE = 9;      // 'S' 'L' 版 種類 番号 x y ボタン 和
 
 struct Packet {

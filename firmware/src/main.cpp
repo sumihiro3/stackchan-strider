@@ -24,6 +24,7 @@
 
 #include <cmath>
 
+#include "battery_level.h"
 #include "car_control.h"
 #include "espnow_pad.h"
 #include "pages.h"
@@ -87,6 +88,8 @@ spin::Mover mover;
 bool buttonSpinLeft = false;  // ボタンで回る向き(初期は右。右はデスクマットでもびっこを引かない)
 bool moverControlling = false;  // 前の loop() で、回る動きが首とうなずきを動かしていたか
 spin::Face faceShown = spin::Face::Normal;
+float batteryVolts = 0;  // 止まっているときの電池の電圧をならした値(回っている間は下がるので使わない)
+int batteryPercent = -1;
 yaw::Integrator bodyYaw;  // 車体の向き [°](頭のジャイロ。頭は車体に留まっている)
 uint32_t imuMs = 0;
 uint32_t stillSinceMs = 0;  // 首を止めた時刻(止めてから少し待ってから、ジャイロのずれを見積もる)
@@ -135,8 +138,8 @@ void setControl(int x, int y, Source source) {
     stickY = constrain(y, -100, 100);
     activeSource = (stickX == 0 && stickY == 0) ? Source::None : source;
     const bool moved = abs(stickX) > car::DEAD_ZONE || abs(stickY) > car::DEAD_ZONE;
-    if (moved && (mover.phase() == spin::Phase::Ready || mover.phase() == spin::Phase::Turning)) {
-        mover.cancel();  // 回っている間にスティックを動かしたら、スティックの操作に戻る
+    if (moved && (mover.phase() == spin::Phase::Ready || mover.phase() == spin::Phase::Turning || mover.looping())) {
+        mover.cancel();  // 回っている間(展示の休みも)にスティックを動かしたら、スティックの操作に戻る
     }
     if (moverControlling && mover.phase() != spin::Phase::Idle && mover.phase() != spin::Phase::Dizzy) {
         return;  // 回っている間は、スティックの値(中心)で止めない
@@ -243,6 +246,26 @@ void updateSpin(uint32_t now) {
         applyDrive();
     }
     applySpinFace(out.face, now);
+}
+
+// 電池の残りを 1 秒ごとに見積もり、顔の電池のマークと StopWatch への返事に出す
+void updateBattery(uint32_t now) {
+    static uint32_t lastMs = 0;
+    if (lastMs && now - lastMs < 1000) {
+        return;
+    }
+    lastMs = now;
+    if (driveApplied != 0) {
+        return;
+    }
+    const float v = M5StackChan.getBatteryVoltage();
+    if (v < 1.0f) {
+        return;
+    }
+    batteryVolts = batteryVolts < 1.0f ? v : batteryVolts * 0.8f + v * 0.2f;
+    batteryPercent = battery::percentFromVolts(batteryVolts);
+    avatar.setBatteryStatus(false, batteryPercent);
+    espnow_pad::setBattery(batteryPercent);
 }
 
 // StopWatch のスティックが倒れている間は、スマホからの値を受け付けない
@@ -411,14 +434,15 @@ void restoreScreen() {
 
 // ---------------------------------------------------------------- ページと API
 void sendJsonState() {
-    char json[400];
+    char json[512];
     snprintf(json, sizeof(json),
              "{\"drive\":%d,\"pitch\":%.1f,\"rev\":%d,\"spin\":%.1f,\"vmax\":%d,\"invert\":%d,\"smile\":%d,\"volt\":%.2f,\"atomBusy\":%d,\"atom\":%d,"
-             "\"move\":%d,\"loop\":%d,\"bleft\":%d,\"turned\":%.0f,\"timeout\":%d,\"yaw\":%.1f,\"bias\":%.2f}",
+             "\"move\":%d,\"loop\":%d,\"bleft\":%d,\"turned\":%.0f,\"timeout\":%d,\"yaw\":%.1f,\"bias\":%.2f,"
+             "\"cycles\":%u,\"expired\":%d,\"batt\":%d}",
              driveSigned, pitchTarget, spinReversed ? 1 : 0, spinDeg, speedMax, invertDirection ? 1 : 0, smileWhileWalking ? 1 : 0,
              M5StackChan.getBatteryVoltage(), atomIsSteering() ? 1 : 0, static_cast<int>(atomState), static_cast<int>(mover.phase()),
-             mover.kind() == spin::Kind::Loop ? 1 : 0, buttonSpinLeft ? 1 : 0, mover.turned(), mover.timedOut() ? 1 : 0, bodyYaw.angle(),
-             bodyYaw.bias());
+             mover.looping() ? 1 : 0, buttonSpinLeft ? 1 : 0, mover.turned(), mover.timedOut() ? 1 : 0, bodyYaw.angle(),
+             bodyYaw.bias(), static_cast<unsigned>(mover.cycles()), mover.expired() ? 1 : 0, batteryPercent);
     server.sendHeader("Cache-Control", "no-store");
     server.send(200, "application/json", json);
 }
@@ -628,6 +652,7 @@ void setup() {
     M5StackChan.begin();
     M5.Display.setBrightness(120);
     avatar.setSpeechFont(&fonts::lgfxJapanGothic_16);
+    avatar.setBatteryIcon(true);
     Serial.begin(115200);
     Serial.printf("[strider] board=%d rotation=%d width=%d height=%d\n", static_cast<int>(M5.getBoard()),
                   M5.Display.getRotation(), M5.Display.width(), M5.Display.height());
@@ -740,6 +765,7 @@ void loop() {
     updateYaw(now);
     updateSpin(now);
     updatePitch(now);
+    updateBattery(now);
 
     if (mode == Mode::Setup) {
         dns.processNextRequest();
@@ -780,7 +806,7 @@ void loop() {
                 showFace();
             }
         } else if (!restartAtMs && !pairConfirmUntilMs) {
-            const bool spinning = mover.phase() == spin::Phase::Ready || mover.phase() == spin::Phase::Turning;
+            const bool spinning = mover.phase() == spin::Phase::Ready || mover.phase() == spin::Phase::Turning || mover.looping();
             if (spinning && M5StackChan.TouchSensor.wasPressed()) {
                 holdHandled = true;  // 回っている間に頭をさわったら止める(離したときに QR は出さない)
                 mover.stop(now);

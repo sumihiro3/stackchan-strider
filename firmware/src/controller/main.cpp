@@ -42,6 +42,8 @@ std::atomic<int> sendResults{0};  // 正 = 届いた回数、負 = 届かなか�
 std::atomic<bool> pairAckPending{false};
 uint8_t pairAckFrom[6];
 int pairAckRssi = 0;
+int8_t pairAckX = 0, pairAckY = 0;
+int chanBattery = -1;  // スタックチャンの電池の残り [%](返事に載っていなければ -1)
 uint16_t ownId = 0;  // 自分の MAC の下 2 バイト。スタックチャンの確認画面に出る番号と見比べる
 
 void setChannel(int ch) {
@@ -86,6 +88,8 @@ void onReceive(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
     if (!pairAckPending) {
         std::memcpy(pairAckFrom, info->src_addr, 6);
         pairAckRssi = info->rx_ctrl ? info->rx_ctrl->rssi : -127;
+        pairAckX = packet.x;
+        pairAckY = packet.y;
         pairAckPending = true;
     }
 }
@@ -121,12 +125,24 @@ void draw(const input::Reading& in) {
     canvas.setTextColor(linked ? TFT_GREEN : TFT_YELLOW);
     canvas.drawCenterString(!paired ? "Pairing" : (linked ? "Linked" : "Search"), cx, top);
     canvas.setTextColor(TFT_DARKGREY);
+    // つながっている間は、スタックチャン(Chan)と自分(Me)の電池の残りを並べる。つながっていなければチャンネルと自分の電池
     const int battery = M5.Power.getBatteryLevel();
-    String sub = String("ch") + channel + (battery >= 0 ? String(" ") + battery + "%" : String());
-    if (input::modeLabel()[0]) {
-        sub += String(" ") + input::modeLabel();
+    const String own = battery >= 0 ? String("Me ") + battery + "%" : String();
+    if (linked && chanBattery >= 0) {
+        const String chan = String("Chan ") + chanBattery + "% ";
+        const int chanW = canvas.textWidth(chan), ownW = canvas.textWidth(own);
+        const int left = cx - (chanW + ownW) / 2;
+        canvas.setTextColor(chanBattery < 20 ? TFT_RED : TFT_WHITE);
+        canvas.drawString(chan, left, top + line);
+        canvas.setTextColor(battery >= 0 && battery < 20 ? TFT_RED : TFT_DARKGREY);
+        canvas.drawString(own, left + chanW, top + line);
+    } else {
+        String sub = String("ch") + channel + " " + own;
+        if (input::modeLabel()[0]) {
+            sub += String(" ") + input::modeLabel();
+        }
+        canvas.drawCenterString(sub, cx, top + line);
     }
-    canvas.drawCenterString(sub, cx, top + line);
     canvas.drawCircle(cx, cy, r, TFT_DARKGREY);
     canvas.fillCircle(cx + in.x * r / 100, cy - in.y * r / 100, 5 * scale, in.stop ? TFT_RED : TFT_CYAN);
     if (in.stop) {
@@ -198,6 +214,7 @@ void loop() {
 
     if (pairAckPending && paired && std::memcmp(pairAckFrom, peer, sizeof(peer)) == 0) {
         lastAppAckMs = millis();  // 登録した相手が、こちらの値を使っている
+        chanBattery = pairAckY == stick_link::ACK_HAS_BATTERY ? pairAckX : -1;
         pairAckPending = false;
     } else if (pairAckPending) {
         const bool accepted = stick_link::acceptPairAck(paired, pairAckRssi, stick_link::PAIR_RSSI_MIN);
@@ -243,10 +260,10 @@ void loop() {
     static uint32_t lastLogMs = 0;
     if (now - lastLogMs >= 2000) {  // USB につないだときの確かめ用
         lastLogMs = now;
-        Serial.printf("[ctl] board=%d paired=%d ch=%d linked=%d x=%d y=%d stop=%d mode=%s batt=%d\n",
+        Serial.printf("[ctl] board=%d paired=%d ch=%d linked=%d x=%d y=%d stop=%d mode=%s batt=%d chan=%d\n",
                       static_cast<int>(M5.getBoard()), paired ? 1 : 0, channel,
                       paired && lastAppAckMs && now - lastAppAckMs < LINK_OK_MS ? 1 : 0, x, y, in.stop ? 1 : 0, input::modeLabel(),
-                      static_cast<int>(M5.Power.getBatteryLevel()));
+                      static_cast<int>(M5.Power.getBatteryLevel()), chanBattery);
     }
     if (now - lastDrawMs >= DRAW_INTERVAL_MS) {
         lastDrawMs = now;
