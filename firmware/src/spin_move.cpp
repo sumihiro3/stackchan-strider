@@ -8,6 +8,14 @@ void Mover::begin(uint32_t now, Kind kind, const Settings& settings) {
     kind_ = kind;
     settings_ = settings;
     timedOut_ = false;
+    looping_ = kind == Kind::Loop;
+    expired_ = false;
+    loopStartMs_ = now;
+    cycles_ = 0;
+    startTurn(now);
+}
+
+void Mover::startTurn(uint32_t now) {
     turned_ = 0;
     haveStartYaw_ = false;
     enter(Phase::Ready, now);
@@ -19,7 +27,7 @@ void Mover::enter(Phase phase, uint32_t now) {
 }
 
 void Mover::startOnce(uint32_t now, const Settings& settings) {
-    if (phase_ == Phase::Idle || phase_ == Phase::Dizzy) {
+    if (phase_ == Phase::Idle || (phase_ == Phase::Dizzy && !looping_)) {
         begin(now, Kind::Once, settings);
     } else if (kind_ == Kind::Loop) {
         stop(now);
@@ -27,7 +35,7 @@ void Mover::startOnce(uint32_t now, const Settings& settings) {
 }
 
 void Mover::toggleLoop(uint32_t now, const Settings& settings) {
-    if (phase_ == Phase::Idle || phase_ == Phase::Dizzy) {
+    if (phase_ == Phase::Idle || (phase_ == Phase::Dizzy && !looping_)) {
         begin(now, Kind::Loop, settings);
     } else {
         stop(now);
@@ -35,6 +43,7 @@ void Mover::toggleLoop(uint32_t now, const Settings& settings) {
 }
 
 void Mover::stop(uint32_t now) {
+    looping_ = false;
     if (phase_ == Phase::Turning && kind_ == Kind::Loop) {
         enter(Phase::Dizzy, now);
     } else if (phase_ != Phase::Dizzy) {
@@ -42,11 +51,13 @@ void Mover::stop(uint32_t now) {
     }
 }
 
-void Mover::cancel() { phase_ = Phase::Idle; }
+void Mover::cancel() {
+    looping_ = false;
+    phase_ = Phase::Idle;
+}
 
 Output Mover::update(uint32_t now, float yawDeg) {
-    const uint32_t elapsed = now - phaseMs_;
-    if (phase_ == Phase::Ready && elapsed >= READY_MS) {
+    if (phase_ == Phase::Ready && now - phaseMs_ >= READY_MS) {
         enter(Phase::Turning, now);
     }
     if (phase_ == Phase::Turning) {
@@ -62,13 +73,33 @@ Output Mover::update(uint32_t now, float yawDeg) {
                 timedOut_ = !done;
                 phase_ = Phase::Idle;
             }
-        } else if (turning >= LOOP_TIMEOUT_MS) {
-            timedOut_ = true;
-            enter(Phase::Dizzy, now);
+        } else {
+            const bool done = turned_ >= EXHIBIT_TURNS * TURN_DEG - settings_.coastDeg;
+            if (done) {
+                cycles_++;
+                enter(Phase::Dizzy, now);
+            } else if (turning >= CYCLE_TIMEOUT_MS) {
+                timedOut_ = true;
+                looping_ = false;
+                enter(Phase::Dizzy, now);
+            }
         }
     }
     if (phase_ == Phase::Dizzy && now - phaseMs_ >= DIZZY_MS) {
-        phase_ = Phase::Idle;
+        if (looping_) {
+            enter(Phase::Rest, now);
+        } else {
+            phase_ = Phase::Idle;
+        }
+    }
+    if (phase_ == Phase::Rest && now - phaseMs_ >= REST_MS) {
+        if (now - loopStartMs_ >= EXHIBIT_MS) {
+            looping_ = false;
+            expired_ = true;
+            phase_ = Phase::Idle;
+        } else {
+            startTurn(now);
+        }
     }
 
     Output out;
@@ -82,6 +113,7 @@ Output Mover::update(uint32_t now, float yawDeg) {
         case Phase::Dizzy:
             out = {false, 0, 0.0f, Face::Dizzy};  // 止まったあとは、スティックで動かせる
             break;
+        case Phase::Rest:
         case Phase::Idle:
             break;
     }

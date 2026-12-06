@@ -134,13 +134,19 @@ void registerPeer(const uint8_t* from) {
     Serial.printf("[atom] paired %02X:%02X:%02X:%02X:%02X:%02X\n", from[0], from[1], from[2], from[3], from[4], from[5]);
 }
 
+int batteryPercent = -1;
+
 void sendAck(const uint8_t* to) {
     uint8_t buf[stick_link::PACKET_SIZE];
-    const stick_link::Packet ack{stick_link::Kind::PairAck, 0, 0, 0, 0};
+    const bool hasBattery = batteryPercent >= 0 && batteryPercent <= 100;
+    const stick_link::Packet ack{stick_link::Kind::PairAck, 0, static_cast<int8_t>(hasBattery ? batteryPercent : 0),
+                                 hasBattery ? stick_link::ACK_HAS_BATTERY : static_cast<int8_t>(0), 0};
     esp_now_send(to, buf, stick_link::encode(ack, buf, sizeof(buf)));
 }
 
 }  // namespace
+
+void setBattery(int percent) { batteryPercent = percent; }
 
 void update(uint32_t now) {
     if (!started) {

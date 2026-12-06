@@ -1,6 +1,7 @@
 // spin_move と yaw_tracker の単体テスト(pio test -e native)
 #include <unity.h>
 
+#include "battery_level.h"
 #include "spin_move.h"
 #include "yaw_tracker.h"
 
@@ -53,29 +54,123 @@ void test_once_times_out() {
     TEST_ASSERT_TRUE(m.timedOut());
 }
 
-void test_loop_toggle_stops_into_dizzy_then_idle() {
+namespace {
+// 展示の 1 回り(いくよ → 3 回転 → 目が回る → 休む)を進める。回り始めの向きは yaw、終わったときの時刻を返す
+uint32_t runCycle(spin::Mover& m, uint32_t t, float yaw) {
+    m.update(t, yaw);
+    t += spin::READY_MS;
+    m.update(t, yaw);  // 回り始める
+    TEST_ASSERT_EQUAL(spin::Phase::Turning, m.phase());
+    t += 5000;
+    m.update(t, yaw + 3 * 360 - 11);
+    TEST_ASSERT_EQUAL(spin::Phase::Turning, m.phase());  // 3 回転 − 惰性 10° までは回る
+    t += 100;
+    spin::Output o = m.update(t, yaw + 3 * 360 - 10);
+    TEST_ASSERT_EQUAL(spin::Phase::Dizzy, m.phase());
+    TEST_ASSERT_FALSE(o.controls);
+    TEST_ASSERT_EQUAL(spin::Face::Dizzy, o.face);
+    t += spin::DIZZY_MS;
+    o = m.update(t, yaw + 3 * 360);
+    TEST_ASSERT_EQUAL(spin::Phase::Rest, m.phase());
+    TEST_ASSERT_EQUAL(spin::Face::Normal, o.face);
+    TEST_ASSERT_EQUAL_INT(0, o.drive);
+    t += spin::REST_MS;
+    return t;
+}
+}  // namespace
+
+void test_exhibit_repeats_turns_dizzy_rest() {
     spin::Mover m;
     m.toggleLoop(0, settings());
-    m.update(spin::READY_MS, 0);
-    m.update(5000, 2000);
-    TEST_ASSERT_EQUAL(spin::Phase::Turning, m.phase());  // 何周しても止まらない
-    m.toggleLoop(6000, settings());
-    spin::Output o = m.update(6000, 2100);
-    TEST_ASSERT_EQUAL(spin::Phase::Dizzy, m.phase());
-    TEST_ASSERT_FALSE(o.controls);  // 目を回している間は、スティックで動かせる
-    TEST_ASSERT_EQUAL(spin::Face::Dizzy, o.face);
-    o = m.update(6000 + spin::DIZZY_MS, 2100);
-    TEST_ASSERT_EQUAL(spin::Phase::Idle, m.phase());
-    TEST_ASSERT_EQUAL(spin::Face::Normal, o.face);
+    TEST_ASSERT_TRUE(m.looping());
+    uint32_t t = runCycle(m, 0, 0);
+    m.update(t, 1080);
+    TEST_ASSERT_EQUAL(spin::Phase::Ready, m.phase());  // 休んだら、またいくよから
+    TEST_ASSERT_EQUAL_UINT32(1, m.cycles());
+    t = runCycle(m, t, 1080);
+    TEST_ASSERT_EQUAL_UINT32(2, m.cycles());
+    TEST_ASSERT_TRUE(m.looping());
 }
 
-void test_loop_times_out_for_safety() {
+void test_exhibit_stops_after_total_time_at_cycle_end() {
+    spin::Mover m;
+    m.toggleLoop(0, settings());
+    uint32_t t = 0;
+    float yaw = 0;
+    while (t < spin::EXHIBIT_MS) {
+        t = runCycle(m, t, yaw);
+        yaw += 3 * 360;
+    }
+    m.update(t, yaw);  // 休み明けに 10 分を過ぎていたら、次を始めずに終わる
+    TEST_ASSERT_EQUAL(spin::Phase::Idle, m.phase());
+    TEST_ASSERT_FALSE(m.looping());
+    TEST_ASSERT_TRUE(m.expired());
+}
+
+void test_exhibit_toggle_while_turning_goes_dizzy_then_idle() {
     spin::Mover m;
     m.toggleLoop(0, settings());
     m.update(spin::READY_MS, 0);
-    m.update(spin::READY_MS + spin::LOOP_TIMEOUT_MS, 9000);
+    m.update(2000, 300);
+    m.toggleLoop(2100, settings());
+    TEST_ASSERT_EQUAL(spin::Phase::Dizzy, m.phase());
+    TEST_ASSERT_FALSE(m.looping());
+    m.update(2100 + spin::DIZZY_MS, 300);
+    TEST_ASSERT_EQUAL(spin::Phase::Idle, m.phase());  // 止めたあとは休みに入らない
+}
+
+void test_exhibit_toggle_while_dizzy_or_rest_stops_the_loop() {
+    spin::Mover m;
+    m.toggleLoop(0, settings());
+    m.update(spin::READY_MS, 0);
+    m.update(5000, 1080);
+    TEST_ASSERT_EQUAL(spin::Phase::Dizzy, m.phase());
+    m.toggleLoop(5100, settings());  // 目を回している間に押すと、目を回し終えて止まる
+    TEST_ASSERT_EQUAL(spin::Phase::Dizzy, m.phase());
+    m.update(5000 + spin::DIZZY_MS, 1080);
+    TEST_ASSERT_EQUAL(spin::Phase::Idle, m.phase());
+
+    m.toggleLoop(20000, settings());
+    m.update(20000 + spin::READY_MS, 0);
+    m.update(25000, 1080);
+    m.update(25000 + spin::DIZZY_MS, 1080);
+    TEST_ASSERT_EQUAL(spin::Phase::Rest, m.phase());
+    m.toggleLoop(25000 + spin::DIZZY_MS + 100, settings());  // 休んでいる間に押すと、すぐ止まる
+    TEST_ASSERT_EQUAL(spin::Phase::Idle, m.phase());
+}
+
+void test_exhibit_turn_timeout_ends_the_loop() {
+    spin::Mover m;
+    m.toggleLoop(0, settings());
+    m.update(spin::READY_MS, 0);
+    m.update(spin::READY_MS + spin::CYCLE_TIMEOUT_MS, 500);  // 床にひっかかって 3 回転できない
     TEST_ASSERT_EQUAL(spin::Phase::Dizzy, m.phase());
     TEST_ASSERT_TRUE(m.timedOut());
+    TEST_ASSERT_FALSE(m.looping());
+}
+
+void test_cancel_during_rest_stops_the_loop() {
+    spin::Mover m;
+    m.toggleLoop(0, settings());
+    m.update(spin::READY_MS, 0);
+    m.update(5000, 1080);
+    m.update(5000 + spin::DIZZY_MS, 1080);
+    m.cancel();
+    TEST_ASSERT_EQUAL(spin::Phase::Idle, m.phase());
+    TEST_ASSERT_FALSE(m.looping());
+    m.update(5000 + spin::DIZZY_MS + spin::REST_MS, 1080);
+    TEST_ASSERT_EQUAL(spin::Phase::Idle, m.phase());
+}
+
+void test_battery_percent_from_volts() {
+    TEST_ASSERT_EQUAL_INT(100, battery::percentFromVolts(4.25f));
+    TEST_ASSERT_EQUAL_INT(100, battery::percentFromVolts(4.20f));
+    TEST_ASSERT_EQUAL_INT(50, battery::percentFromVolts(3.80f));
+    TEST_ASSERT_EQUAL_INT(0, battery::percentFromVolts(3.30f));
+    TEST_ASSERT_EQUAL_INT(0, battery::percentFromVolts(2.0f));
+    TEST_ASSERT_EQUAL_INT(-1, battery::percentFromVolts(0.0f));  // 電池の電圧が読めない
+    const int a = battery::percentFromVolts(3.95f), b = battery::percentFromVolts(4.05f);
+    TEST_ASSERT_TRUE(a > 50 && a < b && b < 100);
 }
 
 void test_stop_while_ready_goes_idle_without_dizzy() {
@@ -143,8 +238,13 @@ int main() {
     RUN_TEST(test_once_waits_then_turns_and_stops_before_full_turn);
     RUN_TEST(test_once_counts_either_direction);
     RUN_TEST(test_once_times_out);
-    RUN_TEST(test_loop_toggle_stops_into_dizzy_then_idle);
-    RUN_TEST(test_loop_times_out_for_safety);
+    RUN_TEST(test_exhibit_repeats_turns_dizzy_rest);
+    RUN_TEST(test_exhibit_stops_after_total_time_at_cycle_end);
+    RUN_TEST(test_exhibit_toggle_while_turning_goes_dizzy_then_idle);
+    RUN_TEST(test_exhibit_toggle_while_dizzy_or_rest_stops_the_loop);
+    RUN_TEST(test_exhibit_turn_timeout_ends_the_loop);
+    RUN_TEST(test_cancel_during_rest_stops_the_loop);
+    RUN_TEST(test_battery_percent_from_volts);
     RUN_TEST(test_stop_while_ready_goes_idle_without_dizzy);
     RUN_TEST(test_cancel_by_stick_skips_dizzy);
     RUN_TEST(test_once_button_while_looping_stops);
